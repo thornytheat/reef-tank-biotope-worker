@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
 from fractions import Fraction
+from functools import cached_property
 
 HABITAT_CHANNELS: tuple[str, ...] = (
     "par_umol",
@@ -36,6 +38,14 @@ class ChannelMoment:
         """Floating-point mean for downstream telemetry inspection."""
         return float(self.mean_exact)
 
+    @cached_property
+    def _float_center_scale(self) -> tuple[float, float, float]:
+        """Cached ``(float(mean), sqrt(variance), variance)`` reused for every colony in a bucket."""
+        if self.count == 0:
+            return 0.0, 0.0, 0.0
+        variance = float(self.variance_exact)
+        return float(self.mean_exact), math.sqrt(variance) if variance > 0.0 else 0.0, variance
+
     @property
     def variance_exact(self) -> Fraction:
         """Exact population variance."""
@@ -46,12 +56,15 @@ class ChannelMoment:
     @property
     def variance(self) -> float:
         """Floating-point population variance."""
-        return float(self.variance_exact)
+        return self._float_center_scale[2]
 
     @property
     def is_degenerate(self) -> bool:
         """True when bucket is empty or variance collapses below floor."""
-        return self.count == 0 or self.variance <= self.variance_floor
+        if self.count == 0:
+            return True
+        # Float comparison first avoids materializing a Fraction for the common case.
+        return self.variance <= self.variance_floor
 
 
 @dataclass(frozen=True)

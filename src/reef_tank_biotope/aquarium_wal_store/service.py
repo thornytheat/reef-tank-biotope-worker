@@ -26,6 +26,7 @@ _SCHEMA: tuple[str, ...] = (
     "CREATE TABLE IF NOT EXISTS aquarium_revisions (tank_id TEXT NOT NULL, revision_id INTEGER NOT NULL, parent_revision INTEGER, fence_epoch INTEGER NOT NULL, step_index INTEGER NOT NULL, weights_json TEXT NOT NULL, guild_digest TEXT NOT NULL, is_active INTEGER NOT NULL DEFAULT 1, created_at_ms INTEGER NOT NULL, PRIMARY KEY (tank_id, revision_id));",
     "CREATE TABLE IF NOT EXISTS biotope_commits (idempotency_key TEXT PRIMARY KEY, tank_id TEXT NOT NULL, revision_id INTEGER NOT NULL, fence_epoch INTEGER NOT NULL, payload_digest TEXT NOT NULL, guild_ids_json TEXT NOT NULL, shard_payload_json TEXT NOT NULL, status TEXT NOT NULL, created_at_ms INTEGER NOT NULL);",
     "CREATE TABLE IF NOT EXISTS bleach_holds (hold_id INTEGER PRIMARY KEY AUTOINCREMENT, tank_id TEXT NOT NULL, revision_id INTEGER NOT NULL, guild_id TEXT NOT NULL, reason TEXT NOT NULL, severity TEXT NOT NULL, active INTEGER NOT NULL DEFAULT 1, created_at_ms INTEGER NOT NULL);",
+    "CREATE INDEX IF NOT EXISTS idx_biotope_commits_payload ON biotope_commits(tank_id, payload_digest, status);",
 )
 
 
@@ -127,6 +128,39 @@ class AquariumWalStore:
             ).fetchall()
             return [(str(r["idempotency_key"]), list(json.loads(str(r["shard_payload_json"])))) for r in rows]
 
+    def active_commit_signature(self, tank_id: str) -> tuple[int, int]:
+        """Cheap fingerprint of the active shard set: (count, max committed revision)."""
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT COUNT(*) AS n, COALESCE(MAX(revision_id), 0) AS m FROM biotope_commits "
+                "WHERE tank_id = ? AND status = 'committed';",
+                (tank_id,),
+            ).fetchone()
+            return (int(row["n"]), int(row["m"])) if row is not None else (0, 0)
+
+    def find_active_payload(self, tank_id: str, payload_digest: str) -> CommitBatchRecord | None:
+        """Return the oldest still-active commit carrying ``payload_digest``, if any."""
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM biotope_commits WHERE tank_id = ? AND payload_digest = ? AND status = 'committed' "
+                "ORDER BY created_at_ms ASC, idempotency_key ASC LIMIT 1;",
+                (tank_id, payload_digest),
+            ).fetchone()
+            if row is None:
+                return None
+            return CommitBatchRecord(
+                str(row["idempotency_key"]),
+                str(row["tank_id"]),
+                int(row["revision_id"]),
+                int(row["fence_epoch"]),
+                str(row["payload_digest"]),
+                tuple(json.loads(str(row["guild_ids_json"]))),
+                str(row["status"]),
+                False,
+                int(row["created_at_ms"]),
+                applied=True,
+            )
+
     def commit_revision(
         self,
         tank_id: str,
@@ -139,8 +173,14 @@ class AquariumWalStore:
         new_state: RankModelState,
         guild_digest: str,
         gated_bundle: GatedGuildBundle | None = None,
+        applied: bool = True,
     ) -> tuple[CommitBatchRecord, RevisionSnapshot]:
-        """Atomically persist a revision using BEGIN IMMEDIATE optimistic concurrency and idempotency."""
+        """Atomically persist a revision using BEGIN IMMEDIATE optimistic concurrency and idempotency.
+
+        ``applied=False`` records a *noop* cycle: the idempotency key and payload are logged for
+        audit but no revision row is created and the tank's active revision / fence epoch /
+        weights / guild digest are left exactly as they were.
+        """
         if not idempotency_key.strip():
             raise ValueError("idempotency_key must be non-empty")
         guild_tuple = tuple(sorted(set(guild_ids)))
@@ -154,12 +194,18 @@ class AquariumWalStore:
                 if existing is not None:
                     if str(existing["tank_id"]) != tank_id or str(existing["payload_digest"]) != payload_digest:
                         raise IdempotencyConflictError(f"Idempotency key {idempotency_key!r} bound to conflicting payload")
+                    status = str(existing["status"])
+                    if status in ("retracted", "rolled_back") and applied:
+                        raise OptimisticConflictError(
+                            f"Idempotency key {idempotency_key!r} is bound to a {status} commit; submit a new key"
+                        )
                     rev_id = int(existing["revision_id"])
                     snap_row = cur.execute("SELECT * FROM aquarium_revisions WHERE tank_id = ? AND revision_id = ?;", (tank_id, rev_id)).fetchone()
                     cur.execute("COMMIT;")
                     rec = CommitBatchRecord(
                         str(existing["idempotency_key"]), str(existing["tank_id"]), rev_id, int(existing["fence_epoch"]),
-                        str(existing["payload_digest"]), tuple(json.loads(str(existing["guild_ids_json"]))), str(existing["status"]), True, int(existing["created_at_ms"]),
+                        str(existing["payload_digest"]), tuple(json.loads(str(existing["guild_ids_json"]))), status, True, int(existing["created_at_ms"]),
+                        applied=False,
                     )
                     return rec, self._row_to_snapshot(snap_row)
 
@@ -167,6 +213,39 @@ class AquariumWalStore:
                 if fence is None:
                     raise RevisionNotFoundError(f"Tank {tank_id!r} is not initialized")
                 active_rev, active_epoch = int(fence["active_revision"]), int(fence["fence_epoch"])
+                active_snap_row = cur.execute(
+                    "SELECT * FROM aquarium_revisions WHERE tank_id = ? AND revision_id = ?;", (tank_id, active_rev)
+                ).fetchone()
+
+                if not applied:
+                    # No-op cycles contribute no colonies: no revision row is written, so the
+                    # version, fence epoch, weights and digest stay exactly as they were.  Because
+                    # nothing moves, they are accepted regardless of the expected revision/epoch.
+                    cur.execute(
+                        "INSERT INTO biotope_commits VALUES (?, ?, ?, ?, ?, ?, ?, 'noop', ?);",
+                        (idempotency_key, tank_id, active_rev, active_epoch, payload_digest, json.dumps(list(guild_tuple)), json.dumps([]), now_ms),
+                    )
+                    cur.execute("COMMIT;")
+                    rec = CommitBatchRecord(idempotency_key, tank_id, active_rev, active_epoch, payload_digest, guild_tuple, "noop", False, now_ms, applied=False)
+                    return rec, self._row_to_snapshot(active_snap_row, override_epoch=active_epoch)
+
+                # A distinct idempotency key that replays the payload of a still-active commit is a
+                # retry: arbitrate it as a deduplicated no-op instead of counting colonies twice.
+                # It moves nothing, so it is accepted even if the caller's expected revision is
+                # stale; only genuinely new payloads must satisfy the optimistic concurrency check.
+                duplicate = cur.execute(
+                    "SELECT * FROM biotope_commits WHERE tank_id = ? AND payload_digest = ? AND status = 'committed' ORDER BY created_at_ms ASC, idempotency_key ASC LIMIT 1;",
+                    (tank_id, payload_digest),
+                ).fetchone()
+                if duplicate is not None:
+                    cur.execute(
+                        "INSERT INTO biotope_commits VALUES (?, ?, ?, ?, ?, ?, ?, 'noop', ?);",
+                        (idempotency_key, tank_id, int(duplicate["revision_id"]), active_epoch, payload_digest, json.dumps(list(guild_tuple)), json.dumps([]), now_ms),
+                    )
+                    cur.execute("COMMIT;")
+                    rec = CommitBatchRecord(idempotency_key, tank_id, int(duplicate["revision_id"]), active_epoch, payload_digest, guild_tuple, "noop", True, now_ms, applied=False)
+                    return rec, self._row_to_snapshot(active_snap_row, override_epoch=active_epoch)
+
                 if active_epoch != expected_fence_epoch:
                     raise OptimisticConflictError(f"Fence epoch mismatch: expected={expected_fence_epoch}, active={active_epoch}")
                 if active_rev != expected_revision:
@@ -191,7 +270,7 @@ class AquariumWalStore:
                         )
                 snap_row = cur.execute("SELECT * FROM aquarium_revisions WHERE tank_id = ? AND revision_id = ?;", (tank_id, next_rev)).fetchone()
                 cur.execute("COMMIT;")
-                rec = CommitBatchRecord(idempotency_key, tank_id, next_rev, active_epoch, payload_digest, guild_tuple, "committed", False, now_ms)
+                rec = CommitBatchRecord(idempotency_key, tank_id, next_rev, active_epoch, payload_digest, guild_tuple, "committed", False, now_ms, applied=True)
                 return rec, self._row_to_snapshot(snap_row, override_epoch=active_epoch)
             except Exception:
                 cur.execute("ROLLBACK;")

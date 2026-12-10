@@ -29,15 +29,20 @@ def generate_synthetic_colonies(
     seed: int = 2026,
     cutoff_day: int = 60,
     include_bleach_outlier: bool = False,
+    id_offset: int = 0,
 ) -> tuple[ColonyCandidate, ...]:
-    """Deterministically synthesize coral-colony candidates across four marine aquarium guilds."""
+    """Deterministically synthesize coral-colony candidates across four marine aquarium guilds.
+
+    ``id_offset`` shifts the generated ``colony_id`` numbering so independently generated
+    batches can be combined without colliding on specimen identifiers.
+    """
     rng = random.Random(seed)
     items: list[ColonyCandidate] = []
     for idx in range(count):
         slot = idx % len(_GUILDS)
         items.append(
             ColonyCandidate(
-                colony_id=f"col-{idx:05d}",
+                colony_id=f"col-{id_offset + idx:05d}",
                 guild_id=_GUILDS[slot],
                 gallery_zone=_ZONES[slot],
                 acclimation_day=1 + (idx % max(1, cutoff_day)),

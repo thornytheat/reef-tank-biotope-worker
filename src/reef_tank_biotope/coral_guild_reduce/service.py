@@ -75,14 +75,80 @@ class CoralGuildReducer:
         )
 
     def reduce_to_accumulators(self, colonies: Iterable[NormalizedColony]) -> dict[str, QuantizedGuildAccumulator]:
-        accumulators: dict[str, QuantizedGuildAccumulator] = {}
-        for colony in colonies:
-            if colony.specimen_weight <= 0.0:
+        """Reduce normalized colonies with integer fixed-point sums converted once per guild.
+
+        Quantized values all share ``self._scale`` as denominator, so per-colony accumulation can
+        be done in plain integers (weight at scale 1, weighted products at scale 2) and converted
+        to exact ``Fraction`` values only once per guild.  The result is bit-identical to
+        ``_from_single``/``merge_guild_pair`` arithmetic while avoiding a gcd per sample.
+        """
+        # guild_id -> [count, weight_int, score_int, affinity_int, thermal_int, allelo_int, [feat_ints], dim]
+        totals = self.accumulate_records(            (
+                c.guild_id,
+                c.specimen_weight,
+                c.aligned_score,
+                c.biotope_affinity,
+                c.thermal_stress,
+                c.allelopathy_score,
+                c.rank_features,
+            )
+            for c in colonies
+        )
+        return self.materialize_totals(totals)
+
+    def materialize_records(self, records: Iterable[tuple[Any, ...]]) -> dict[str, QuantizedGuildAccumulator]:
+        """Reduce pre-standardized records (see ``standardized_records``) to exact accumulators."""
+        return self.materialize_totals(self.accumulate_records(records))
+
+    def accumulate_records(self, records: Iterable[tuple[Any, ...]]) -> dict[str, list[Any]]:
+        """Accumulate quantized fixed-point integers per guild from normalized records.
+
+        Each record is ``(guild_id, weight, score, affinity, thermal, allelo, features)`` as
+        produced by :meth:`salinity_par_norm.SalinityParNormalizer.standardized_records`; zero or
+        negative weights are ignored exactly like masked colonies.
+        """
+        scale = self._scale
+        totals: dict[str, list[Any]] = {}
+        for guild_id, weight, score, affinity, thermal, allelo, features in records:
+            if weight <= 0.0:
                 continue
-            item = self._from_single(colony)
-            prev = accumulators.get(colony.guild_id)
-            accumulators[colony.guild_id] = item if prev is None else self.merge_guild_pair(prev, item)
-        return dict(sorted(accumulators.items()))
+            w_int = round(weight * scale)
+            bucket = totals.get(guild_id)
+            if bucket is None:
+                bucket = [0, 0, 0, 0, 0, 0, [0] * len(features), len(features)]
+                totals[guild_id] = bucket
+            elif bucket[7] != len(features):
+                raise ValueError(f"Feature dim mismatch for {guild_id}: {bucket[7]} != {len(features)}")
+            bucket[0] += 1
+            bucket[1] += w_int
+            bucket[2] += round(score * scale) * w_int
+            bucket[3] += round(affinity * scale) * w_int
+            bucket[4] += round(thermal * scale) * w_int
+            bucket[5] += round(allelo * scale) * w_int
+            feats = bucket[6]
+            for idx, value in enumerate(features):
+                feats[idx] += round(value * scale) * w_int
+        return totals
+
+    def materialize_totals(self, totals: Mapping[str, list[Any]]) -> dict[str, QuantizedGuildAccumulator]:
+        """Convert accumulated per-guild integer totals into exact ``Fraction`` accumulators."""
+        scale = self._scale
+        scale_sq = scale * scale
+        accumulators: dict[str, QuantizedGuildAccumulator] = {}
+        for gid in sorted(totals):
+            count, w_int, score_int, affinity_int, thermal_int, allelo_int, feat_ints, dim = totals[gid]
+            accumulators[gid] = QuantizedGuildAccumulator(
+                guild_id=gid,
+                active_count=count,
+                total_weight=Fraction(w_int, scale),
+                weighted_score_sum=Fraction(score_int, scale_sq),
+                weighted_affinity_sum=Fraction(affinity_int, scale_sq),
+                weighted_thermal_sum=Fraction(thermal_int, scale_sq),
+                weighted_allelopathy_sum=Fraction(allelo_int, scale_sq),
+                weighted_feature_sums=tuple(Fraction(v, scale_sq) for v in feat_ints),
+                feature_dim=dim,
+            )
+        return accumulators
 
     def merge_accumulator_maps(self, *maps: Mapping[str, QuantizedGuildAccumulator]) -> dict[str, QuantizedGuildAccumulator]:
         merged: dict[str, QuantizedGuildAccumulator] = {}

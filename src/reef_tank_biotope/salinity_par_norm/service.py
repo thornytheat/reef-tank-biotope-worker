@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import math
 from fractions import Fraction
-from typing import Iterable, Mapping
+from typing import Any, Iterable, Mapping
 
 from reef_tank_biotope.salinity_par_norm.contracts import (
     HABITAT_CHANNELS,
@@ -64,25 +64,40 @@ class SalinityParNormalizer:
         )
 
     def compute_channel_moment(self, channel_name: str, values: Iterable[float]) -> ChannelMoment:
-        """Compute exact shifted centered moments resistant to large baseline offsets."""
-        exact_vals = [Fraction(v) for v in values]
-        count = len(exact_vals)
+        """Compute exact shifted centered moments resistant to large baseline offsets.
+
+        All float operands share a power-of-two denominator, so shifted coordinates are summed as
+        exact integers in one common fixed-point scale and only converted to ``Fraction`` at the
+        end.  The result is bit-identical to per-value rational arithmetic while avoiding a
+        ``Fraction`` object (and gcd normalization) per sample.
+        """
+        float_vals = [float(v) for v in values]
+        count = len(float_vals)
         if count == 0:
             return self.empty_channel_moment(channel_name)
 
-        # Anchor to minimum value so shifted coordinates stay small and deterministic.
-        anchor = min(exact_vals)
-        shifted_sum = Fraction(0)
-        shifted_sq_sum = Fraction(0)
-        for v in exact_vals:
-            s = v - anchor
-            shifted_sum += s
-            shifted_sq_sum += s * s
+        # Float ordering is exact rational ordering, so the smallest float is the smallest value.
+        anchor_num, anchor_den = min(float_vals).as_integer_ratio()
+        ratios = [v.as_integer_ratio() for v in float_vals]
+        scale_bits = max(
+            max(d.bit_length() - 1 for _n, d in ratios),
+            anchor_den.bit_length() - 1,
+        )
+        anchor_scaled = anchor_num << (scale_bits - (anchor_den.bit_length() - 1))
+        shifted_sum_int = 0
+        shifted_sq_sum_int = 0
+        for num, den in ratios:
+            shifted = (num << (scale_bits - (den.bit_length() - 1))) - anchor_scaled
+            shifted_sum_int += shifted
+            shifted_sq_sum_int += shifted * shifted
+        scale = 1 << scale_bits
+        shifted_sum = Fraction(shifted_sum_int, scale)
+        shifted_sq_sum = Fraction(shifted_sq_sum_int, scale * scale)
         m2 = shifted_sq_sum - (shifted_sum * shifted_sum) / count
         return ChannelMoment(
             channel_name=channel_name,
             count=count,
-            anchor=anchor,
+            anchor=Fraction(anchor_num, anchor_den),
             shifted_sum=shifted_sum,
             m2=m2,
             variance_floor=self._variance_floor,
@@ -146,16 +161,69 @@ class SalinityParNormalizer:
         """Compute guarded z-score returning 0.0 on empty or zero-variance buckets."""
         if moment.is_degenerate:
             return 0.0
-        std = math.sqrt(moment.variance)
+        center, std, _variance = moment._float_center_scale
         if std <= 0.0 or not math.isfinite(std):
             return 0.0
-        centered = float(Fraction(value) - moment.mean_exact)
-        z_val = centered / std
+        z_val = (value - center) / std
         if z_val > self._z_clip:
             return self._z_clip
         if z_val < -self._z_clip:
             return -self._z_clip
         return z_val
+
+    @staticmethod
+    def _standardize_cached(value: float, moment: ChannelMoment, clip: float) -> float:
+        """Hot-path z-score using the moment's cached center/variance/scale."""
+        if moment.count == 0:
+            return 0.0
+        center, std, variance = moment._float_center_scale
+        if variance <= moment.variance_floor or std <= 0.0 or not math.isfinite(std):
+            return 0.0
+        z_val = (value - center) / std
+        if z_val > clip:
+            return clip
+        if z_val < -clip:
+            return -clip
+        return z_val
+
+    def standardized_records(
+        self,
+        candidates: Iterable[ColonyCandidate],
+        reference_profiles: Mapping[str, GuildHabitatProfile],
+        global_reference: GuildHabitatProfile,
+    ) -> Iterable[tuple[Any, ...]]:
+        """Yield fixed-point reduction records without materializing ``NormalizedColony``.
+
+        Records use the exact same standardization expressions as :meth:`normalize_candidates`
+        (``(guild_id, specimen_weight, aligned_score, biotope_affinity, thermal_stress,
+        allelopathy_score, rank_features)``), so downstream fixed-point reduction is identical.
+        """
+        clip = self._z_clip
+        thermal_scale = self._thermal_scale
+        thermal_center = self._thermal_center
+        for row in candidates:
+            profile = reference_profiles.get(row.guild_id, global_reference)
+            z_par = self._standardize_cached(row.par_umol, profile.channels["par_umol"], clip)
+            z_alk = self._standardize_cached(row.alkalinity_dkh, profile.channels["alkalinity_dkh"], clip)
+            z_sal = self._standardize_cached(row.salinity_psu, profile.channels["salinity_psu"], clip)
+            z_flow = self._standardize_cached(row.flow_cms, profile.channels["flow_cms"], clip)
+            thermal_conf = stable_thermal_confidence(
+                row.thermal_stress,
+                scale=thermal_scale,
+                center=thermal_center,
+            )
+            # Deviation penalty rewards habitat telemetry aligned with guild equilibrium.
+            habitat_penalty = 0.04 * (abs(z_par) + abs(z_alk) + abs(z_sal) + abs(z_flow))
+            aligned_score = max(0.0, (row.biotope_affinity * thermal_conf) - habitat_penalty)
+            yield (
+                row.guild_id,
+                row.specimen_weight,
+                aligned_score,
+                row.biotope_affinity,
+                row.thermal_stress,
+                row.allelopathy_score,
+                row.rank_features,
+            )
 
     def normalize_candidates(
         self,
@@ -190,16 +258,19 @@ class SalinityParNormalizer:
                     degenerate.append(f"{gid}:{ch_name}")
 
         normalized: list[NormalizedColony] = []
+        clip = self._z_clip
+        thermal_scale = self._thermal_scale
+        thermal_center = self._thermal_center
         for row in rows:
             profile = guild_profiles.get(row.guild_id, global_profile)
-            z_par = self.standardize_value(row.par_umol, profile.channels["par_umol"])
-            z_alk = self.standardize_value(row.alkalinity_dkh, profile.channels["alkalinity_dkh"])
-            z_sal = self.standardize_value(row.salinity_psu, profile.channels["salinity_psu"])
-            z_flow = self.standardize_value(row.flow_cms, profile.channels["flow_cms"])
+            z_par = self._standardize_cached(row.par_umol, profile.channels["par_umol"], clip)
+            z_alk = self._standardize_cached(row.alkalinity_dkh, profile.channels["alkalinity_dkh"], clip)
+            z_sal = self._standardize_cached(row.salinity_psu, profile.channels["salinity_psu"], clip)
+            z_flow = self._standardize_cached(row.flow_cms, profile.channels["flow_cms"], clip)
             thermal_conf = stable_thermal_confidence(
                 row.thermal_stress,
-                scale=self._thermal_scale,
-                center=self._thermal_center,
+                scale=thermal_scale,
+                center=thermal_center,
             )
             # Deviation penalty rewards habitat telemetry aligned with guild equilibrium.
             habitat_penalty = 0.04 * (abs(z_par) + abs(z_alk) + abs(z_sal) + abs(z_flow))

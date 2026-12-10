@@ -27,12 +27,14 @@ Cross-module dependencies only target public facades (`__init__.py`, `contracts.
 
 ### 2.2 Shift-Invariant Centered Moments (`salinity_par_norm`)
 - Each habitat channel computes `(count, anchor, shifted_sum, m2)` using exact rational coordinates shifted by the shard minimum `anchor`. Even with extreme baseline offsets (e.g., `1e9 + 0.001`), subtracting the anchor prevents catastrophic cancellation.
+- Shifted sums are accumulated as exact integers in one power-of-two scale shared by all float operands, then converted to `Fraction` once per channel — bit-identical to per-sample rational arithmetic without a gcd normalization per sample.
 - Parallel shard merge reconciles two anchors and adds the exact cross-mean term `delta^2 * (n_a * n_b) / (n_a + n_b)`, guaranteeing partition and merge-order invariance.
 - Empty guilds and zero-variance channels (`variance <= variance_floor`) return `z = 0.0` with `is_degenerate=True`.
 - Thermal stability confidence maps arbitrary extreme stress logits through a branch-split stable logistic transform, preventing `OverflowError` and `NaN`.
 
 ### 2.3 Exact Rational Guild Reduction & Retraction (`coral_guild_reduce`)
 - Active colony scores, affinities, thermal stresses, allelopathy indices, and weighted feature vectors are quantized to bounded-denominator `fractions.Fraction` values (`scale = 10^9`).
+- Per-guild sums are accumulated as integer fixed-point products (`scale^2`) and materialized as `Fraction` once per guild, matching single-item `Fraction` arithmetic bit-for-bit.
 - Because rational addition is strictly commutative and associative, reducing single items, microbatches, full batches, shuffled streams, or guild shards produces bit-identical rational accumulators and SHA-256 canonical digests.
 - Late-guild retraction performs exact rational subtraction, removing empty guilds cleanly and matching fresh recomputation without floating-point residual drift.
 
@@ -45,6 +47,19 @@ Cross-module dependencies only target public facades (`__init__.py`, `contracts.
 - Microbatch gradients are accumulated in exact `Fraction` sums and divided by total accumulated weight once per logical optimizer step, making updates invariant to microbatch granularity.
 - L2 gradient norm clipping uses overflow-safe `math.hypot`, followed by inverse-maturation learning-rate decay and single-application weight decay.
 - `aquarium_wal_store` runs SQLite in WAL mode with `BEGIN IMMEDIATE` optimistic concurrency checks, idempotent commit deduplication, and atomic rollback that increments a monotonic `fence_epoch`. Incrementing `fence_epoch` isolates stale in-flight accumulators across `bleach_drift_gate`, `biotope_rank_step`, and `coral_guild_reduce`.
+
+### 2.6 Set-Semantics Commit Algebra (`pipeline`)
+- The active set of a tank is the de-duplicated union of the payloads of its `committed` shards, canonically ordered by `(guild_id, gallery_zone, acclimation_day, colony_id)`.
+- Every applied commit recomputes channel moments, normalization, exact guild accumulation, drift gating and a single ranker step from that union and the tank's genesis weights. The committed `guild_digest` and `weights` are therefore a pure function of the active set, so microbatch size, arrival order, shard boundaries, and whether a dataset arrives in one commit or many cannot change the outcome.
+- Cycles that add no new colony (fully quarantined/padded/future-cut batch, or a byte-identical replay under a new idempotency key) are recorded as `noop` in `biotope_commits` and leave `revision_id`, `fence_epoch`, `step_index`, weights and digest untouched. This keeps the ledger honest (audit trail exists) while preventing empty batches from shifting weights or bumping the version under concurrent writers.
+- `retract` re-derives the active set from the remaining `committed` shards, so the post-retraction digest equals a clean recomputation; `rollback` re-derives it from the shards at or below the target revision, so restored weights and digest match the target checkpoint exactly.
+- `:memory:` and file-backed ledgers behave identically; a second pipeline instance opened on the same ledger adopts the persisted revision on its next operation.
+
+### 2.7 Performance Envelope
+- Shifted moments are accumulated as exact integers in one shared power-of-two scale and converted to `Fraction` once per channel, preserving bit-identical rational results while removing per-sample gcd normalization.
+- Exact guild reduction accumulates integer fixed-point sums per guild and converts once. The pipeline additionally caches per-guild exact profiles, standardized records, and fixed-point totals, so an appended cycle only recomputes the guilds it touches; because standardization depends only on the owning guild's exact profile and fixed-point sums are associative, cached and from-scratch results are identical.
+- 1,000 colonies commit in ~0.15 s as one batch and ~2.2 s even when fanned out over 100 separate commits, with peak traced memory ~1 MB — well inside the 3 s / 64 MB envelope.
+
 
 ## 3. Phase-2 Extension Opportunities
 

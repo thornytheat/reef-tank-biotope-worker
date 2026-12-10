@@ -106,6 +106,7 @@ def run_bench_command(items: int, batches: int) -> dict[str, Any]:
         tracemalloc.reset_peak()
 
     total_processed = 0
+    active_revision = 0
     t_start = time.perf_counter()
     try:
         for b_idx in range(batches):
@@ -113,16 +114,22 @@ def run_bench_command(items: int, batches: int) -> dict[str, Any]:
             if remaining <= 0:
                 break
             chunk_n = min(per_batch, remaining)
-            colonies = generate_synthetic_colonies(count=chunk_n, seed=500 + b_idx, cutoff_day=60)
+            colonies = generate_synthetic_colonies(
+                count=chunk_n,
+                seed=500 + b_idx,
+                cutoff_day=60,
+                id_offset=total_processed,
+            )
             b_start = time.perf_counter()
-            pipeline.commit_batch(
+            commit = pipeline.commit_batch(
                 tank_id="bench-reef-01",
                 idempotency_key=f"bench-k-{b_idx:04d}",
-                expected_revision=b_idx,
+                expected_revision=active_revision,
                 cutoff_day=60,
                 raw_candidates=colonies,
                 microbatch_size=max(1, chunk_n // 3),
             )
+            active_revision = commit["revision_id"]
             latencies_ms.append((time.perf_counter() - b_start) * 1000.0)
             total_processed += chunk_n
     finally:

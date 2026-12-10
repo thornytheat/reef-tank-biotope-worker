@@ -43,9 +43,10 @@ Request JSON:
 }
 ```
 Responses:
-- `200 OK`: Commit metadata (`revision_id`, `fence_epoch`, `deduplicated`, `guild_digest`, `weights`, `quarantined_guilds`, `effective_weights`).
+- `200 OK`: Commit metadata (`revision_id`, `fence_epoch`, `deduplicated`, `applied`, `guild_digest`, `weights`, `quarantined_guilds`, `effective_weights`).
+  - `applied=false` marks a cycle that contributed no new colony (empty after causal/mask filtering, or a payload already present in the active set). Such cycles are written to the ledger as `noop`: `revision_id`, `fence_epoch`, `step_index`, `weights` and `guild_digest` are unchanged, and the response echoes the current revision.
 - `400 Bad Request`: Malformed JSON or missing/invalid fields.
-- `409 Conflict`: Optimistic concurrency mismatch, stale revision/fence, or idempotency key reused with conflicting payload digest.
+- `409 Conflict`: Optimistic concurrency mismatch, stale revision/fence, or idempotency key reused with conflicting payload digest. A `noop` cycle never conflicts, and replaying an already-active payload under a new idempotency key is deduplicated rather than counted twice.
 
 ### `GET /api/v1/reef/revisions?tank_id=<tank_id>`
 Returns `200 OK` with `active_revision`, `fence_epoch`, `active_weights`, `revisions[]`, and `holds[]`.
@@ -62,8 +63,15 @@ Returns `200 OK` with `retracted_guilds`, `removed_empty_guilds`, `retracted_col
 
 - `tank_fences`: Tracks active revision pointer and monotonic `fence_epoch` per `tank_id`.
 - `aquarium_revisions`: Immutable version checkpoints with parent pointer, step index, serialized weights, and canonical guild digest.
-- `biotope_commits`: Idempotent commit log storing payload digest, guild IDs, canonical candidate payload, and lifecycle status (`committed` / `retracted` / `rolled_back`).
+- `biotope_commits`: Idempotent commit log storing payload digest, guild IDs, canonical candidate payload, and lifecycle status (`committed` / `noop` / `retracted` / `rolled_back`). `noop` rows carry the active revision at the time of submission and never add a revision row.
 - `bleach_holds`: Audit ledger for quarantined guilds, late retractions, and operator rollbacks.
+
+The active state of a tank is a pure function of the *union* of its non-retracted `committed` shard payloads, de-duplicated by `colony_id`. Normalization, exact reduction, gating and the ranker step are recomputed from that union on every applied commit, using the tank's genesis weights as the base. Consequently:
+
+- Single-item, microbatch, full-batch, shuffled, guild-sharded and split-across-commit histories produce the identical digest and weights.
+- `microbatch_size` only affects throughput, never the result.
+- `rollback` restores the exact digest/weights recorded at the target revision and fences stale accumulators with a fresh `fence_epoch`.
+- `retract` exactly subtracts the retracted shard and matches a fresh recomputation from the remaining shards.
 
 ## 4. CLI Subcommands
 

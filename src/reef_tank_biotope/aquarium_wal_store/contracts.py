@@ -43,9 +43,10 @@ class CommitBatchRecord:
     fence_epoch: int
     payload_digest: str
     guild_ids: tuple[str, ...]
-    status: str  # "committed" | "retracted" | "rolled_back"
+    status: str  # "committed" | "noop" | "retracted" | "rolled_back"
     deduplicated: bool
     created_at_ms: int
+    applied: bool = True
 
 
 @dataclass(frozen=True)
